@@ -14,6 +14,7 @@ Run smoke test anytime:
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -125,8 +126,28 @@ def write_order_and_outbox_atomic(
     Return True on commit.
     """
     # TODO 2: Replace placeholder with atomic transaction implementation.
-    _ = (db, order, event_id, event_type, fail_after_order)
-    return False
+    # The engine's transaction() is re-entrant, so insert_* calls join this one:
+    # an exception here rolls back the order, the outbox row and their WAL entries.
+    with db.transaction():
+        db.insert_shipment(order)
+        if fail_after_order:
+            raise RuntimeError("Injected failure between order write and outbox write")
+        db.insert_outbox_event(
+            {
+                "id": event_id,
+                "aggregatetype": "Shipment",
+                "aggregateid": order["shipment_id"],
+                "type": event_type,
+                "payload": {
+                    "shipment_id": order["shipment_id"],
+                    "depot_id": order["depot_id"],
+                    "cod_amount_vnd": int(order["cod_amount_vnd"]),
+                    "status": order["status"],
+                },
+                "created_at_ms": int(order.get("updated_at_ms", 0)) or int(time.time() * 1000),
+            }
+        )
+    return True
 
 
 def route_outbox_event(
@@ -143,8 +164,17 @@ def route_outbox_event(
         - Headers: {"event_id": outbox_record["id"], "event_type": outbox_record["type"]}
     """
     # TODO 3: Replace placeholder with broker.produce(...) call using Outbox Event Router rules.
-    _ = (outbox_record, topic_prefix)
-    return broker.produce("placeholder.topic", key="placeholder", value=None)
+    payload = outbox_record["payload"]
+    value = json.loads(payload) if isinstance(payload, str) else payload
+    return broker.produce(
+        f"{topic_prefix}.outbox.event.{outbox_record['aggregatetype']}",
+        key=outbox_record["aggregateid"],
+        value=value,
+        headers={
+            "event_id": outbox_record["id"],
+            "event_type": outbox_record["type"],
+        },
+    )
 
 
 # =============================================================================
