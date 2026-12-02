@@ -55,14 +55,55 @@ def run_delete_visibility_drill(
     # 4. Update hop_shipment_id: IN_TRANSIT -> DELIVERY_FAILED -> COD_COLLECTED
     # 5. Hard-delete delete_shipment_id
     # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)
-    _ = (seed_path, delete_shipment_id, hop_shipment_id)
+    seed_file = Path(seed_path) if seed_path is not None else RAW_DATA_DIR / "logix_shipments_seed.json"
+    seed = json.loads(seed_file.read_text(encoding="utf-8"))
+
+    db = SourceDatabase()
+    slot = "logix_m1_slot"
+    db.create_replication_slot(slot, start_lsn=0)
+
+    for shipment in seed:
+        db.insert_shipment(shipment)
+
+    # Intermediate states of the "hop" shipment, then a hard delete.
+    base_ts = max(int(s["updated_at_ms"]) for s in seed)
+    db.update_shipment_status(hop_shipment_id, "DELIVERY_FAILED", base_ts + 1000)
+    db.update_shipment_status(hop_shipment_id, "COD_COLLECTED", base_ts + 2000)
+    db.hard_delete_shipment(delete_shipment_id, base_ts + 3000)
+
+    # Nightly batch only sees the final state of the table.
+    batch_rows = db.extract_nightly_batch()
+    batch_ids = [r["shipment_id"] for r in batch_rows]
+    batch_statuses = {r["status"] for r in batch_rows}
+
+    # Log-based CDC replays every committed change, including the delete + tombstone.
+    events = db.read_cdc_events(slot, include_tombstones=True)
+
+    cdc_delete_events = [
+        e for e in events
+        if e["key"] == delete_shipment_id
+        and e["value"] is not None
+        and e["value"]["op"] == "d"
+    ]
+    # Tombstone has value=None: check it before touching the payload.
+    tombstone_events = [
+        e for e in events if e["key"] == delete_shipment_id and e["value"] is None
+    ]
+    cdc_hop_statuses = [
+        e["value"]["after"]["status"]
+        for e in events
+        if e["key"] == hop_shipment_id
+        and e["value"] is not None
+        and e["value"]["after"] is not None
+    ]
+
     return {
-        "batch_shipment_ids": [],
-        "batch_saw_delete": True,
-        "batch_saw_intermediate_failed": True,
-        "cdc_delete_events": [],
-        "tombstone_events": [],
-        "cdc_hop_statuses": [],
+        "batch_shipment_ids": batch_ids,
+        "batch_saw_delete": delete_shipment_id in batch_ids,
+        "batch_saw_intermediate_failed": "DELIVERY_FAILED" in batch_statuses,
+        "cdc_delete_events": cdc_delete_events,
+        "tombstone_events": tombstone_events,
+        "cdc_hop_statuses": cdc_hop_statuses,
     }
 
 
